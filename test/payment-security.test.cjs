@@ -7,7 +7,7 @@ const test = require('node:test');
 // tests away from the developer's root .env and real payment/email credentials.
 const originalCwd = process.cwd();
 process.chdir(os.tmpdir());
-const { createRazorpayPaidOrder, verifyRazorpayPaymentRequest, handleRazorpayWebhookRequest } = require('../server.cjs');
+const { createRazorpayPaidOrder, verifyRazorpayPaymentRequest, handleRazorpayWebhookRequest, reconcilePayments, sendOrderConfirmationEmail } = require('../server.cjs');
 process.chdir(originalCwd);
 
 function fakeDatabase() {
@@ -34,8 +34,26 @@ function fakeDatabase() {
     },
     delete() { documents.delete(this.path); return Promise.resolve(); },
   });
+  const collection = (name) => ({
+    doc: (id) => reference(name, id),
+    where: (field, operator, value) => ({
+      limit: () => ({
+        get: async () => {
+          assert.equal(operator, '==');
+          const docs = [...documents.entries()]
+            .filter(([path, data]) => path.startsWith(`${name}/`) && data?.[field] === value)
+            .map(([path]) => {
+              const id = path.slice(name.length + 1);
+              const ref = reference(name, id);
+              return { id, ref, data: () => structuredClone(documents.get(path)) };
+            });
+          return { empty: docs.length === 0, docs };
+        },
+      }),
+    }),
+  });
   return {
-    collection: (name) => ({ doc: (id) => reference(name, id) }),
+    collection,
     seed: (collection, id, value) => documents.set(`${collection}/${id}`, structuredClone(value)),
     read: (collection, id) => documents.get(`${collection}/${id}`),
     count: (collection) => [...documents.keys()].filter((key) => key.startsWith(`${collection}/`)).length,
@@ -122,43 +140,35 @@ function webhookGateway() {
   };
 }
 
-test('two captured checkouts for the last item create one order and retain a paid review record', async () => {
+test('two captured checkouts for the last item retain both paid orders, with the depleted one in review', async () => {
   const database = fakeDatabase();
   database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 1 } });
   database.seed('pendingOrders', 'order_a', pendingOrder('order_a'));
   database.seed('pendingOrders', 'order_b', pendingOrder('order_b'));
-  const sent = [];
-  const dependencies = { database, sendConfirmation: async (orderId) => { sent.push(orderId); } };
+  const dependencies = { database };
 
   const outcomes = await Promise.allSettled([
     createRazorpayPaidOrder('order_a', capturedPayment('order_a'), 'webhook', dependencies),
     createRazorpayPaidOrder('order_b', capturedPayment('order_b'), 'webhook', dependencies),
   ]);
 
-  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 1);
-  assert.equal(outcomes.filter((outcome) => outcome.status === 'rejected').length, 1);
-  assert.equal(outcomes.find((outcome) => outcome.status === 'rejected').reason.code, 'captured-inventory-conflict');
-  assert.equal(database.count('orders'), 1);
-  assert.equal(database.count('orders_production'), 1);
+  assert.equal(outcomes.filter((outcome) => outcome.status === 'fulfilled').length, 2);
+  assert.equal(database.count('orders'), 2);
+  assert.equal(database.count('orders_production'), 2);
   assert.equal(database.read('products', 'tee').sizes.M, 0);
-  assert.deepEqual(sent, ['order_a']);
 
   const review = database.read('pendingOrders', 'order_b');
-  assert.equal(review.status, 'captured_inventory_conflict');
-  assert.equal(review.paymentStatus, 'captured');
+  assert.equal(review.status, 'PAID_REVIEW');
+  assert.equal(review.paymentStatus, 'PAID');
   assert.equal(review.customer.email, 'dummy@example.invalid');
   assert.equal(review.totalAmount, 100);
   assert.deepEqual(review.capturedPaymentIds, ['pay_order_b']);
   assert.equal(review.paymentException.razorpayOrderId, 'order_b');
-  assert.equal(database.read('orders', 'order_b'), undefined);
+  assert.equal(database.read('orders', 'order_b').orderStatus, 'PAYMENT_REVIEW');
 
-  await assert.rejects(
-    createRazorpayPaidOrder('order_b', capturedPayment('order_b'), 'webhook', dependencies),
-    { code: 'captured-inventory-conflict' },
-  );
+  await createRazorpayPaidOrder('order_b', capturedPayment('order_b'), 'webhook', dependencies);
   assert.deepEqual(database.read('pendingOrders', 'order_b').capturedPaymentIds, ['pay_order_b']);
   assert.equal(database.read('products', 'tee').sizes.M, 0);
-  assert.deepEqual(sent, ['order_a']);
 });
 
 test('a known paid order ID alone or a mismatched callback never discloses customer details', async () => {
@@ -218,8 +228,7 @@ test('concurrent different payments for one order cannot claim the same paid res
   const database = fakeDatabase();
   database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 1 } });
   database.seed('pendingOrders', 'order_same', pendingOrder('order_same'));
-  const sent = [];
-  const dependencies = { database, sendConfirmation: async (id) => { sent.push(id); } };
+  const dependencies = { database };
   const outcomes = await Promise.allSettled([
     createRazorpayPaidOrder('order_same', capturedPayment('order_same'), 'checkout', dependencies),
     createRazorpayPaidOrder('order_same', { ...capturedPayment('order_same'), gatewayPaymentId: 'pay_other' }, 'checkout', dependencies),
@@ -229,7 +238,6 @@ test('concurrent different payments for one order cannot claim the same paid res
   assert.equal(outcomes.find((outcome) => outcome.status === 'rejected').reason.statusCode, 409);
   assert.equal(database.count('orders'), 1);
   assert.equal(database.read('products', 'tee').sizes.M, 0);
-  assert.deepEqual(sent, ['order_same']);
 });
 
 test('an unverified payment never creates a paid order', async () => {
@@ -246,7 +254,7 @@ test('an unverified payment never creates a paid order', async () => {
   assert.equal(database.count('orders'), 0);
 });
 
-test('captured stock exception reports review without suggesting another payment', async () => {
+test('captured stock exception persists a review order without suggesting another payment', async () => {
   const database = fakeDatabase();
   database.seed('pendingOrders', 'order_review', {
     ...pendingOrder('order_review'),
@@ -258,11 +266,11 @@ test('captured stock exception reports review without suggesting another payment
     { body: { orderId: 'order_review', payment: { razorpay_signature: 'valid' } } }, res,
     { database, paymentGateway: { verifyPayment: async () => capturedPayment('order_review') } },
   );
-  assert.equal(res.code, 409);
-  assert.equal(res.body.paymentStatus, 'captured');
+  assert.equal(res.code, 200);
+  assert.equal(res.body.paymentStatus, 'PAID');
   assert.equal(res.body.orderStatus, 'requires_review');
-  assert.match(res.body.message, /Do not pay again/);
-  assert.equal(database.count('orders'), 0);
+  assert.match(res.body.message, /do not pay again/i);
+  assert.equal(database.count('orders'), 1);
 
   const unverified = response();
   await verifyRazorpayPaymentRequest(
@@ -270,7 +278,7 @@ test('captured stock exception reports review without suggesting another payment
     { database, paymentGateway: { verifyPayment: async () => ({ verified: false, paymentStatus: 'failed' }) } },
   );
   assert.equal(unverified.code, 200);
-  assert.equal(database.read('pendingOrders', 'order_review').paymentStatus, 'captured');
+  assert.equal(database.read('pendingOrders', 'order_review').paymentStatus, 'PAID');
 });
 
 test('captured webhook rejects invalid signature before any mutation', async () => {
@@ -290,13 +298,10 @@ test('captured webhook finalizes once and duplicate delivery does not repeat sto
   const database = fakeDatabase();
   database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 1 } });
   database.seed('pendingOrders', 'order_webhook', pendingOrder('order_webhook'));
-  const sent = [];
   const dependencies = {
     database,
     paymentGateway: webhookGateway(),
-    finalize: (orderId, verification, source) => createRazorpayPaidOrder(orderId, verification, source, {
-      database, sendConfirmation: async (id) => { sent.push(id); },
-    }),
+    finalize: (orderId, verification, source) => createRazorpayPaidOrder(orderId, verification, source, { database }),
   };
   const request = capturedWebhook('order_webhook');
   const first = response();
@@ -304,7 +309,6 @@ test('captured webhook finalizes once and duplicate delivery does not repeat sto
   assert.equal(first.code, 200);
   assert.equal(database.read('orders', 'order_webhook').status, 'paid');
   assert.equal(database.read('products', 'tee').sizes.M, 0);
-  assert.deepEqual(sent, ['order_webhook']);
 
   const browserReturn = response();
   await verifyRazorpayPaymentRequest(
@@ -313,14 +317,13 @@ test('captured webhook finalizes once and duplicate delivery does not repeat sto
     { database, paymentGateway: { verifyPayment: async () => capturedPayment('order_webhook') } },
   );
   assert.equal(browserReturn.code, 200);
-  assert.equal(browserReturn.body.paymentStatus, 'paid');
+  assert.equal(browserReturn.body.paymentStatus, 'PAID');
   assert.equal(browserReturn.body.order.customer.email, 'dummy@example.invalid');
-  assert.deepEqual(sent, ['order_webhook']);
 
   const lateFailure = response();
   await handleRazorpayWebhookRequest(capturedWebhook('order_webhook', 'evt_late_failure_paid', true, 'payment.failed'), lateFailure, dependencies);
   assert.equal(lateFailure.code, 200);
-  assert.equal(database.read('pendingOrders', 'order_webhook'), undefined);
+  assert.equal(database.read('pendingOrders', 'order_webhook').paymentStatus, 'PAID');
   assert.equal(database.read('orders', 'order_webhook').status, 'paid');
 
   const duplicate = response();
@@ -329,42 +332,36 @@ test('captured webhook finalizes once and duplicate delivery does not repeat sto
   assert.match(duplicate.body.message, /Already processed/);
   assert.equal(database.count('orders'), 1);
   assert.equal(database.read('products', 'tee').sizes.M, 0);
-  assert.deepEqual(sent, ['order_webhook']);
 });
 
 test('captured webhook records depleted stock for manual review and acknowledges repeats', async () => {
   const database = fakeDatabase();
   database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 0 } });
   database.seed('pendingOrders', 'order_depleted', pendingOrder('order_depleted'));
-  let sends = 0;
   const dependencies = {
     database,
     paymentGateway: webhookGateway(),
-    finalize: (orderId, verification, source) => createRazorpayPaidOrder(orderId, verification, source, {
-      database, sendConfirmation: async () => { sends += 1; },
-    }),
+    finalize: (orderId, verification, source) => createRazorpayPaidOrder(orderId, verification, source, { database }),
   };
   const request = capturedWebhook('order_depleted');
   const first = response();
   await handleRazorpayWebhookRequest(request, first, dependencies);
   assert.equal(first.code, 200);
   assert.match(first.body.message, /manual review/);
-  assert.equal(database.read('pendingOrders', 'order_depleted').paymentStatus, 'captured');
-  assert.equal(database.count('orders'), 0);
-  assert.equal(sends, 0);
+  assert.equal(database.read('pendingOrders', 'order_depleted').paymentStatus, 'PAID');
+  assert.equal(database.count('orders'), 1);
 
   const duplicate = response();
   await handleRazorpayWebhookRequest(request, duplicate, dependencies);
   assert.equal(duplicate.code, 200);
   assert.match(duplicate.body.message, /Already processed/);
-  assert.equal(database.count('orders'), 0);
-  assert.equal(sends, 0);
+  assert.equal(database.count('orders'), 1);
 
   const delayedFailure = response();
   await handleRazorpayWebhookRequest(capturedWebhook('order_depleted', 'evt_late_failure', true, 'payment.failed'), delayedFailure, dependencies);
   assert.equal(delayedFailure.code, 200);
-  assert.equal(database.read('pendingOrders', 'order_depleted').status, 'captured_inventory_conflict');
-  assert.equal(database.read('pendingOrders', 'order_depleted').paymentStatus, 'captured');
+  assert.equal(database.read('pendingOrders', 'order_depleted').status, 'PAID_REVIEW');
+  assert.equal(database.read('pendingOrders', 'order_depleted').paymentStatus, 'PAID');
 });
 
 test('captured webhook with 200 paise cannot finalize a persisted 6100 paise checkout', async () => {
@@ -385,7 +382,7 @@ test('captured webhook with 200 paise cannot finalize a persisted 6100 paise che
       database, sendConfirmation: async () => assert.fail('Unverified amount must not email'),
     }),
   });
-  assert.equal(res.code, 500);
+  assert.equal(res.code, 409);
   assert.equal(database.count('orders'), 0);
   assert.equal(database.read('products', 'tee').sizes.M, 1);
 });
@@ -398,6 +395,105 @@ test('failed webhook still marks a pending payment as failed', async () => {
     database, paymentGateway: webhookGateway(),
   });
   assert.equal(res.code, 200);
-  assert.equal(database.read('pendingOrders', 'order_failed').paymentStatus, 'failed');
+  assert.equal(database.read('pendingOrders', 'order_failed').paymentStatus, 'FAILED');
   assert.equal(database.count('orders'), 0);
+});
+
+test('an order.paid webhook resolves the Razorpay reference to the Kohleyed order ID', async () => {
+  const database = fakeDatabase();
+  database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 1 } });
+  database.seed('pendingOrders', 'KHL-00000000-0000-4000-8000-000000000001', {
+    ...pendingOrder('order_gateway_reference'),
+    kohleyedOrderId: 'KHL-00000000-0000-4000-8000-000000000001',
+    orderStatus: 'AWAITING_PAYMENT', paymentStatus: 'PENDING',
+  });
+  const res = response();
+  await handleRazorpayWebhookRequest(
+    capturedWebhook('order_gateway_reference', 'evt_order_paid', true, 'order.paid'),
+    res,
+    { database, paymentGateway: webhookGateway() },
+  );
+  assert.equal(res.code, 200);
+  assert.equal(database.read('orders', 'KHL-00000000-0000-4000-8000-000000000001').payment.razorpayOrderId, 'order_gateway_reference');
+  assert.equal(database.read('pendingOrders', 'KHL-00000000-0000-4000-8000-000000000001').paymentStatus, 'PAID');
+});
+
+test('email delivery failure updates only delivery metadata after the paid order is persisted', async () => {
+  const database = fakeDatabase();
+  database.seed('orders', 'KHL-email-failure', {
+    status: 'paid', customer: { email: 'dummy@example.invalid', name: 'Dummy' }, items: [], pricing: { total: 100 },
+    emailDelivery: { status: 'PENDING', attempts: 0 },
+  });
+  const outcome = await sendOrderConfirmationEmail('KHL-email-failure', {
+    database,
+    transporter: { sendMail: async () => {
+      throw Object.assign(new Error('Invalid login'), {
+        code: 'EAUTH', responseCode: 535, command: 'AUTH PLAIN',
+        response: '535-5.7.8 Username and Password not accepted. dummy@example.invalid',
+      });
+    } },
+  });
+  const order = database.read('orders', 'KHL-email-failure');
+  assert.equal(outcome.status, 'failed');
+  assert.equal(outcome.message, 'Gmail SMTP authentication failed.');
+  assert.equal(order.status, 'paid');
+  assert.equal(order.emailDelivery.status, 'FAILED');
+  assert.equal(order.emailDelivery.attempts, 1);
+  assert.equal(order.emailDelivery.lastError, 'smtp_delivery_failed');
+  assert.equal(order.emailDelivery.lastFailure.providerCategory, 'eauth');
+  assert.ok(order.emailDelivery.lastAttemptAt);
+
+  const correctedEmail = 'corrected@example.invalid';
+  await database.collection('orders').doc('KHL-email-failure').update({
+    customer: { ...order.customer, email: correctedEmail },
+  });
+  const correctedOrder = structuredClone(database.read('orders', 'KHL-email-failure'));
+  let sends = 0;
+  const dependencies = {
+    database, manual: true,
+    transporter: { sendMail: async (message) => {
+      sends += 1;
+      assert.equal(message.to, correctedEmail);
+      assert.match(message.subject, /Kohleyed order confirmation/);
+      assert.match(message.html, /Kohleyed/);
+      return { accepted: [correctedEmail], messageId: 'mock-confirmation' };
+    } },
+  };
+  const outcomes = await Promise.all([
+    sendOrderConfirmationEmail('KHL-email-failure', dependencies),
+    sendOrderConfirmationEmail('KHL-email-failure', dependencies),
+  ]);
+  assert.deepEqual(outcomes.map((result) => result.status).sort(), ['sent', 'skipped']);
+  assert.equal(sends, 1);
+  const { emailDelivery, ...afterResend } = database.read('orders', 'KHL-email-failure');
+  assert.equal(emailDelivery.status, 'SENT');
+  assert.equal(emailDelivery.attempts, 2);
+  const { emailDelivery: priorDelivery, ...beforeResend } = correctedOrder;
+  assert.deepEqual(emailDelivery.lastFailure, priorDelivery.lastFailure);
+  assert.deepEqual(afterResend, beforeResend);
+  assert.equal(database.count('orders'), 1);
+});
+
+test('reconciliation finalises a previously failed captured-payment write without another charge', async () => {
+  const database = fakeDatabase();
+  database.seed('products', 'tee', { name: 'Dummy tee', sizes: { M: 1 } });
+  database.seed('pendingOrders', 'KHL-recovery', {
+    ...pendingOrder('order_recovery'), kohleyedOrderId: 'KHL-recovery',
+    status: 'PENDING', paymentStatus: 'PENDING', orderStatus: 'AWAITING_PAYMENT',
+  });
+  await assert.rejects(
+    createRazorpayPaidOrder('KHL-recovery', capturedPayment('order_recovery'), 'checkout', {
+      database, finalize: async () => { throw new Error('temporary Firestore failure'); },
+    }),
+  );
+  assert.equal(database.count('orders'), 0);
+
+  const result = await reconcilePayments({
+    database,
+    paymentGateway: { findCapturedPayment: async () => capturedPayment('order_recovery') },
+    sendConfirmation: async () => ({ status: 'skipped' }),
+  });
+  assert.equal(result.recovered, 1);
+  assert.equal(database.read('orders', 'KHL-recovery').payment.razorpayOrderId, 'order_recovery');
+  assert.equal(database.read('pendingOrders', 'KHL-recovery').paymentStatus, 'PAID');
 });

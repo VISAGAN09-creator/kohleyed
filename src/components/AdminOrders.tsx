@@ -1,11 +1,13 @@
-import { ChevronDown, ChevronUp, Download, LoaderCircle, LogOut, Pencil, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
+import { ChevronDown, ChevronUp, Download, LoaderCircle, LogOut, Mail, Pencil, RefreshCw, Search, ShieldCheck, X } from 'lucide-react';
 import { Fragment, useCallback, useEffect, useMemo, useState } from 'react';
 import {
   type AdminOrder,
   type FulfillmentStatus,
   fetchAdminOrders,
   deleteAdminOrder,
+  resendAdminOrderConfirmation,
   saveFulfillmentStatuses,
+  updateAdminOrderEmail,
 } from '../lib/adminApi';
 import { cn } from '../lib/utils';
 import { formatPrice } from '../utils/format';
@@ -58,6 +60,12 @@ function statusClass(status: FulfillmentStatus) {
   return 'border-amber-400/40 bg-amber-400/10 text-amber-100';
 }
 
+function emailStatusClass(status: string | undefined) {
+  if (status === 'SENT') return 'text-emerald-300';
+  if (status === 'FAILED') return 'text-red-300';
+  return 'text-amber-200';
+}
+
 function csvCell(value: unknown) {
   const text = String(value ?? '').replace(/\r\n/g, '\n').replace(/\r/g, '\n');
   const protectedText = /^\s*[=+\-@]/.test(text) ? `'${text}` : text;
@@ -85,7 +93,7 @@ function orderItemsForCsv(order: AdminOrder) {
 
 function downloadOrdersCsv(orders: AdminOrder[]) {
   const rows = [
-    ['Order ID', 'Order Type', 'Order Date', 'Customer Name', 'Customer Email', 'Phone Number', 'Shipping Address', 'Country', 'State', 'City', 'Pincode', 'Products / Items', 'Order Total (INR)', 'Payment Method', 'Payment Status', 'Fulfillment Status', 'Gateway Order ID'],
+    ['Order ID', 'Order Type', 'Order Date', 'Customer Name', 'Customer Email', 'Phone Number', 'Shipping Address', 'Country', 'State', 'City', 'Pincode', 'Products / Items', 'Order Total (INR)', 'Payment Method', 'Payment Status', 'Email Delivery Status', 'Fulfillment Status', 'Gateway Order ID'],
     ...orders.map((order) => [
       order.orderId,
       order.orderType === 'walk-in' ? 'Walk-in' : 'Online',
@@ -102,6 +110,7 @@ function downloadOrdersCsv(orders: AdminOrder[]) {
       order.pricing.total ?? '',
       order.payment.method === 'other' ? order.payment.otherMethod || 'Other' : order.payment.method || order.payment.gateway || '',
       order.paymentStatus || '',
+      order.emailDelivery?.status || '',
       statusLabels[order.fulfillmentStatus],
       order.payment.razorpayOrderId || order.payment.cashfreeOrderId || '',
     ]),
@@ -133,11 +142,14 @@ export function AdminOrders({ adminEmail, onSignOut, onExit, onOpenInventory }: 
   const [walkInOpen, setWalkInOpen] = useState(false);
   const [deletingOrderId, setDeletingOrderId] = useState<string | null>(null);
   const [search, setSearch] = useState('');
+  const [editingEmailOrderId, setEditingEmailOrderId] = useState<string | null>(null);
+  const [emailDraft, setEmailDraft] = useState('');
+  const [emailSaving, setEmailSaving] = useState(false);
+  const [resendingOrderId, setResendingOrderId] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    setError(null);
 
     fetchAdminOrders(filter, controller.signal)
       .then((nextOrders) => setOrders(nextOrders))
@@ -236,6 +248,33 @@ export function AdminOrders({ adminEmail, onSignOut, onExit, onOpenInventory }: 
     try { await deleteAdminOrder(order.orderId); setNotice(`Order ${order.orderId} deleted. Payment was not refunded.`); setRefreshKey((key) => key + 1); }
     catch (deleteError) { setError(deleteError instanceof Error ? deleteError.message : 'Unable to delete this order.'); }
     finally { setDeletingOrderId(null); }
+  };
+
+  const saveCustomerEmail = async (orderId: string) => {
+    if (emailSaving || resendingOrderId === orderId) return;
+    setEmailSaving(true); setError(null); setNotice(null);
+    try {
+      await updateAdminOrderEmail(orderId, emailDraft.trim());
+      setEditingEmailOrderId(null);
+      setNotice('Customer email updated. Resend the confirmation when ready.');
+      setRefreshKey((key) => key + 1);
+    } catch (emailError) {
+      setError(emailError instanceof Error ? emailError.message : 'Unable to update the customer email.');
+    } finally { setEmailSaving(false); }
+  };
+
+  const resendConfirmation = async (orderId: string) => {
+    if (resendingOrderId || editingEmailOrderId === orderId) return;
+    setResendingOrderId(orderId); setError(null); setNotice(null);
+    try {
+      await resendAdminOrderConfirmation(orderId);
+      setNotice('Confirmation accepted by the email provider.');
+    } catch (resendError) {
+      setError(resendError instanceof Error ? resendError.message : 'Unable to resend the confirmation email.');
+    } finally {
+      setRefreshKey((key) => key + 1);
+      setResendingOrderId(null);
+    }
   };
 
   return (
@@ -346,6 +385,8 @@ export function AdminOrders({ adminEmail, onSignOut, onExit, onOpenInventory }: 
                   const isEditing = editingOrderId === order.orderId;
                   const isExpanded = expandedOrderId === order.orderId;
                   const customer = customerName(order);
+                  const emailStatus = order.emailDelivery?.status || 'PENDING';
+                  const canResend = emailStatus === 'PENDING' || emailStatus === 'FAILED';
                   return (
                     <Fragment key={order.orderId}>
                       <tr className={cn('border-b border-white/[0.07] transition-colors hover:bg-white/[0.025]', pending[order.orderId] && 'bg-amber-300/[0.045]')}>
@@ -362,7 +403,19 @@ export function AdminOrders({ adminEmail, onSignOut, onExit, onOpenInventory }: 
                           </button>
                         </td>
                         <td className="px-5 py-4 align-top font-medium text-zinc-100">{formatPrice(order.pricing.total)}</td>
-                        <td className="px-5 py-4 align-top"><p className="text-zinc-200">{order.orderType === 'walk-in' ? 'Walk-in' : 'Online'}</p><p className="mt-1 text-xs capitalize text-zinc-400">{order.payment.method === 'other' ? order.payment.otherMethod || 'Other' : order.payment.method || order.payment.gateway || '—'}</p><p className="mt-1 text-xs text-zinc-500">{order.paymentStatus || '—'}</p></td>
+                        <td className="px-5 py-4 align-top">
+                          <p className="text-zinc-200">{order.orderType === 'walk-in' ? 'Walk-in' : 'Online'}</p>
+                          <p className="mt-1 text-xs capitalize text-zinc-400">{order.payment.method === 'other' ? order.payment.otherMethod || 'Other' : order.payment.method || order.payment.gateway || '—'}</p>
+                          <p className="mt-1 text-xs text-zinc-500">Payment: {order.paymentStatus || '—'}</p>
+                          {order.orderType !== 'walk-in' && <>
+                            <p className={cn('mt-1 text-xs', emailStatusClass(emailStatus))}>Email: {emailStatus}</p>
+                            {order.emailDelivery?.lastError && <p className="mt-1 text-xs text-red-300">{order.emailDelivery.lastErrorMessage || order.emailDelivery.lastError.replace(/_/g, ' ')}</p>}
+                            {editingEmailOrderId === order.orderId ? (
+                              <div className="mt-2 flex gap-1"><input value={emailDraft} onChange={(event) => setEmailDraft(event.target.value)} aria-label={`Customer email for ${order.orderId}`} className="min-w-0 rounded border border-white/20 bg-[#111214] px-2 py-1 text-xs text-white" /><button type="button" disabled={emailSaving} onClick={() => void saveCustomerEmail(order.orderId)} className="text-xs text-white underline disabled:opacity-50">Save</button></div>
+                            ) : <button type="button" onClick={() => { setEditingEmailOrderId(order.orderId); setEmailDraft(order.customer.email || ''); }} className="mt-1 text-xs text-zinc-300 underline">Correct email</button>}
+                            {canResend && <button type="button" disabled={Boolean(resendingOrderId) || editingEmailOrderId === order.orderId} onClick={() => void resendConfirmation(order.orderId)} className="mt-1 flex items-center gap-1 text-xs text-zinc-300 underline disabled:opacity-50"><Mail size={12} />{resendingOrderId === order.orderId ? 'Sending…' : 'Resend confirmation'}</button>}
+                          </>}
+                        </td>
                         <td className="px-5 py-4 align-top whitespace-nowrap text-zinc-300">{formatOrderDate(order.createdAt)}<button type="button" onClick={() => void deleteOrder(order)} disabled={Boolean(deletingOrderId)} className="mt-2 block rounded-lg border border-red-400/30 px-2 py-1 text-xs text-red-200 hover:bg-red-400/10 disabled:opacity-50">{deletingOrderId === order.orderId ? 'Deleting…' : 'Delete'}</button></td>
                         <td className="px-2 py-4 align-top">
                           <button type="button" onClick={() => setEditingOrderId(isEditing ? null : order.orderId)} aria-label={`Edit fulfillment status for order ${order.orderId}`} aria-expanded={isEditing} className="grid size-9 place-items-center rounded-lg border border-white/15 text-zinc-300 transition hover:border-white/40 hover:bg-white/10 hover:text-white focus:outline-none focus:ring-2 focus:ring-white/30">

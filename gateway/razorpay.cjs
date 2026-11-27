@@ -57,7 +57,10 @@ async function createOrder({ amount, currency = 'INR', receipt, items }) {
       amount: amountInPaise,
       currency,
       receipt: String(receipt || `kohleyed_${Date.now()}`).slice(0, 40),
-      notes: { item_count: String(Array.isArray(items) ? items.length : 0) },
+      notes: {
+        item_count: String(Array.isArray(items) ? items.length : 0),
+        kohleyed_order_id: String(receipt || '').slice(0, 40),
+      },
     }),
   });
   if (typeof order.id !== 'string' || !order.id || order.currency !== currency || order.amount !== amountInPaise) {
@@ -106,11 +109,26 @@ async function verifyWebhookPayment({ orderId, paymentId }) {
   };
 }
 
+async function findCapturedPayment({ orderId }) {
+  if (!orderId) return { verified: false, paymentStatus: 'invalid_order' };
+  const order = await razorpayRequest(`/orders/${encodeURIComponent(orderId)}`);
+  if (order.id !== orderId || order.status !== 'paid' || order.currency !== 'INR') {
+    return { verified: false, paymentStatus: order.status || 'unknown' };
+  }
+  const payments = await razorpayRequest(`/orders/${encodeURIComponent(orderId)}/payments`);
+  const captured = Array.isArray(payments.items)
+    ? payments.items.find((payment) => payment?.status === 'captured' && payment.order_id === orderId)
+    : null;
+  if (!captured?.id) return { verified: false, paymentStatus: 'payment_not_found' };
+  return verifyWebhookPayment({ orderId, paymentId: captured.id });
+}
+
 module.exports = {
   name: 'razorpay',
   gatewayName: 'razorpay',
   createOrder,
   verifyPayment,
   verifyWebhookPayment,
+  findCapturedPayment,
   verifyWebhookSignature,
 };

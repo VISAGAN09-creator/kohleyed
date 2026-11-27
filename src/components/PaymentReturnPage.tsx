@@ -13,6 +13,7 @@ type VerificationState =
   | { status: 'loading' }
   | { status: 'success'; firestoreOrderId: string; order: { items: { id: string; name: string; price: number; quantity: number }[]; totalAmount: number; customer: { name?: string; firstName?: string; lastName?: string; email: string } } | null }
   | { status: 'review'; message: string; orderId: string }
+  | { status: 'processing'; message: string; orderId: string }
   | { status: 'failed'; message: string; paymentStatus?: string }
   | { status: 'error'; message: string };
 
@@ -31,13 +32,19 @@ export function PaymentReturnPage({ orderId, onBack }: PaymentReturnPageProps) {
     }
 
     async function verifyPayment() {
+      const payment = JSON.parse(sessionStorage.getItem('razorpay_payment_response') || 'null');
+      if (!payment) {
+        setState({ status: 'processing', orderId: orderId || '', message: 'Razorpay confirmed your payment. We are finalising your order and will not charge you again.' });
+        try { localStorage.removeItem('cart'); } catch { /* ignore */ }
+        return;
+      }
       try {
         const response = await fetch(paymentApiPath('/verify-payment'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
             orderId,
-            payment: JSON.parse(sessionStorage.getItem('razorpay_payment_response') || 'null'),
+            payment,
           }),
         });
 
@@ -59,10 +66,17 @@ export function PaymentReturnPage({ orderId, onBack }: PaymentReturnPageProps) {
             localStorage.removeItem('cart');
             sessionStorage.removeItem('razorpay_payment_response');
           } catch { /* ignore */ }
-        } else if (data.orderStatus === 'requires_review' && data.paymentStatus === 'captured') {
+        } else if (data.orderStatus === 'requires_review' && ['captured', 'PAID'].includes(data.paymentStatus)) {
           setState({
             status: 'review',
             message: data.message || 'Your payment was received, but your order needs manual review. Please do not pay again.',
+            orderId: data.orderId || orderId,
+          });
+          try { localStorage.removeItem('cart'); } catch { /* ignore */ }
+        } else if (data.orderStatus === 'processing' && data.paymentStatus === 'PAID') {
+          setState({
+            status: 'processing',
+            message: data.message || 'Your payment was received. We are finalising your order; please do not pay again.',
             orderId: data.orderId || orderId,
           });
           try { localStorage.removeItem('cart'); } catch { /* ignore */ }
@@ -75,10 +89,8 @@ export function PaymentReturnPage({ orderId, onBack }: PaymentReturnPageProps) {
         }
       } catch (err) {
         console.error('[PaymentReturn] Verification error:', err);
-        setState({
-          status: 'error',
-          message: err instanceof Error ? err.message : 'Failed to verify payment.',
-        });
+        setState({ status: 'processing', orderId: orderId || '', message: 'Razorpay reported a successful payment. We are confirming your order and will not charge you again.' });
+        try { localStorage.removeItem('cart'); } catch { /* ignore */ }
       }
     }
 
@@ -202,6 +214,20 @@ export function PaymentReturnPage({ orderId, onBack }: PaymentReturnPageProps) {
             {import.meta.env.VITE_CONTACT_EMAIL && <a className="w-full h-14 bg-black text-white text-xs font-bold uppercase tracking-[0.16em] flex items-center justify-center" href={`mailto:${import.meta.env.VITE_CONTACT_EMAIL}?subject=${encodeURIComponent(`Order ${state.orderId} needs review`)}`}>
               Contact Support
             </a>}
+          </>
+        )}
+
+        {state.status === 'processing' && (
+          <>
+            <div className="h-16 w-16 bg-[#f39c12]/10 text-[#f39c12] rounded-full flex items-center justify-center mb-6">
+              <span className="h-9 w-9 animate-spin rounded-full border-[3px] border-current/20 border-t-current" />
+            </div>
+            <h1 className="font-display text-3xl font-bold mb-3">Payment Received</h1>
+            <p className="text-[#666666] mb-3">{state.message}</p>
+            <p className="text-xs font-mono text-[#999999] mb-8 bg-[#f5f5f5] px-3 py-1.5 rounded-md">Order ID: {state.orderId}</p>
+            <button type="button" className="w-full h-14 bg-black text-white text-xs font-bold uppercase tracking-[0.16em] hover:bg-[#333333] transition flex items-center justify-center" onClick={onBack}>
+              Continue Shopping
+            </button>
           </>
         )}
 

@@ -56,6 +56,24 @@ function trimText(value: string) {
   return value.trim().replace(/\s+/g, ' ');
 }
 
+const EMAIL_DOMAIN_CORRECTIONS: Record<string, string> = {
+  'gmial.com': 'gmail.com',
+  'gmail.con': 'gmail.com',
+  'yahooo.com': 'yahoo.com',
+};
+
+function suggestedEmailAddress(value: string) {
+  const [localPart, domain] = value.toLowerCase().split('@');
+  const correctedDomain = domain && EMAIL_DOMAIN_CORRECTIONS[domain];
+  return localPart && correctedDomain ? `${localPart}@${correctedDomain}` : null;
+}
+
+function checkoutAttemptId() {
+  return typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+}
+
 export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) {
   const [email, setEmail] = useState('');
   const country = 'IN';
@@ -68,6 +86,9 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
   const [pinCode, setPinCode] = useState('');
   const [pinMessage, setPinMessage] = useState('');
   const [phone, setPhone] = useState('');
+  const [attemptId, setAttemptId] = useState<string | null>(null);
+  const [emailSuggestion, setEmailSuggestion] = useState<string | null>(null);
+  const [acknowledgedEmail, setAcknowledgedEmail] = useState<string | null>(null);
 
   const [errors, setErrors] = useState<Set<string>>(new Set());
   const [toast, setToast] = useState<ToastState>(null);
@@ -275,6 +296,12 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
   const handlePayNow = async () => {
     const details = validateRequiredFields();
     if (!details) return;
+    const suggestedEmail = suggestedEmailAddress(details.email);
+    if (suggestedEmail && acknowledgedEmail !== details.email) {
+      setEmailSuggestion(suggestedEmail);
+      showToast('Confirm the email address before continuing.', 'error');
+      return;
+    }
     if (refreshStatus !== 'ready' || checkoutLines.length === 0 || total === null || total <= 0) {
       showToast('Your cart is empty', 'error');
       return;
@@ -294,6 +321,8 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
     }
 
     setIsPaying(true);
+    const currentAttemptId = attemptId || checkoutAttemptId();
+    setAttemptId(currentAttemptId);
 
     // Load the gateway's client-side SDK/script
     const isLoaded = await loadGatewayScript();
@@ -310,6 +339,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          checkoutAttemptId: currentAttemptId,
           items: checkoutLines.map((line) => ({
             id: line.checkoutProductId ?? line.id,
             quantity: line.quantity,
@@ -379,11 +409,8 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
           onSuccess: (paymentData) => {
             try {
               sessionStorage.setItem('razorpay_payment_response', JSON.stringify(paymentData));
-              window.location.hash = `#payment-return?order_id=${encodeURIComponent(orderData.orderId)}`;
-            } catch {
-              showToast('Payment completed, but verification details could not be saved. Please contact support.', 'error');
-              setIsPaying(false);
-            }
+            } catch { /* The verified webhook can still complete this payment. */ }
+            window.location.hash = `#payment-return?order_id=${encodeURIComponent(orderData.orderId)}`;
           },
 
           onDismiss: () => {
@@ -542,10 +569,32 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
               value={email}
               onBlur={validateEmail}
               onFocus={() => clearError('email')}
-              onChange={(event) => setEmail(event.target.value)}
+              onChange={(event) => {
+                setEmail(event.target.value);
+                setEmailSuggestion(null);
+                setAcknowledgedEmail(null);
+                setAttemptId(null);
+              }}
               placeholder="Email"
               className={inputClass('email')}
             />
+            {emailSuggestion && (
+              <div className="mt-2 rounded-md border border-amber-300/50 bg-amber-50 px-3 py-2 text-xs text-amber-950" role="status">
+                <p>Did you mean <strong>{emailSuggestion}</strong>?</p>
+                <div className="mt-2 flex gap-3">
+                  <button type="button" className="font-semibold underline" onClick={() => {
+                    setEmail(emailSuggestion);
+                    setAcknowledgedEmail(emailSuggestion);
+                    setEmailSuggestion(null);
+                    setAttemptId(null);
+                  }}>Use suggested address</button>
+                  <button type="button" className="underline" onClick={() => {
+                    setAcknowledgedEmail(trimText(email));
+                    setEmailSuggestion(null);
+                  }}>Continue with entered address</button>
+                </div>
+              </div>
+            )}
           </div>
 
           <div className="mb-5 mt-8">
@@ -565,7 +614,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
             <input
               value={fullName}
               onFocus={() => clearError('fullName')}
-              onChange={(event) => setFullName(event.target.value)}
+              onChange={(event) => { setFullName(event.target.value); setAttemptId(null); }}
               placeholder="Name"
               autoComplete="name"
               className={inputClass('fullName')}
@@ -576,7 +625,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
             <input
               value={doorNo}
               onFocus={() => clearError('doorNo')}
-              onChange={(event) => setDoorNo(event.target.value)}
+              onChange={(event) => { setDoorNo(event.target.value); setAttemptId(null); }}
               placeholder="Door No."
               autoComplete="address-line1"
               className={inputClass('doorNo')}
@@ -587,7 +636,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
             <input
               value={addressLine1}
               onFocus={() => clearError('addressLine1')}
-              onChange={(event) => setAddressLine1(event.target.value)}
+              onChange={(event) => { setAddressLine1(event.target.value); setAttemptId(null); }}
               placeholder="Address Line 1"
               autoComplete="street-address"
               className={inputClass('addressLine1')}
@@ -597,7 +646,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
           <div className="mb-4">
             <input
               value={addressLine2}
-              onChange={(event) => setAddressLine2(event.target.value)}
+              onChange={(event) => { setAddressLine2(event.target.value); setAttemptId(null); }}
               placeholder="Address Line 2 (optional)"
               autoComplete="address-line2"
               className={inputClass('addressLine2')}
@@ -609,7 +658,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
               <input
                 value={city}
                 onFocus={() => clearError('city')}
-                onChange={(event) => setCity(event.target.value)}
+                onChange={(event) => { setCity(event.target.value); setAttemptId(null); }}
                 placeholder="City"
                 autoComplete="address-level2"
                 className={inputClass('city')}
@@ -622,6 +671,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
                 onChange={(event) => {
                   clearError('state');
                   setState(event.target.value);
+                  setAttemptId(null);
                 }}
                 className={inputClass('state')}
               >
@@ -643,6 +693,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
                   setPinCode(nextPinCode);
                   setState('');
                   setPinMessage('');
+                  setAttemptId(null);
                 }}
                 placeholder="Pincode"
                 className={inputClass('pinCode')}
@@ -661,7 +712,7 @@ export function CheckoutPage({ lines, onClearCart, onBack }: CheckoutPageProps) 
                 autoComplete="tel-national"
                 maxLength={10}
                 onFocus={() => clearError('phone')}
-                onChange={(event) => setPhone(event.target.value.replace(/\D/g, '').slice(0, 10))}
+                onChange={(event) => { setPhone(event.target.value.replace(/\D/g, '').slice(0, 10)); setAttemptId(null); }}
                 placeholder="Phone Number"
                 className={`${inputClass('phone')} pr-12`}
               />

@@ -68,6 +68,14 @@ export type AdminOrder = {
     paymentStatus?: string;
   };
   paymentStatus: string | null;
+  orderStatus?: string | null;
+  emailDelivery?: {
+    status?: 'PENDING' | 'SENDING' | 'SENT' | 'FAILED' | string;
+    attempts?: number;
+    lastAttemptAt?: string | null;
+    lastError?: string | null;
+    lastErrorMessage?: string | null;
+  } | null;
   orderType?: 'walk-in' | string;
   fulfillmentStatus: FulfillmentStatus;
   createdAt: string | null;
@@ -173,6 +181,20 @@ export async function createWalkInOrder(payload: WalkInOrderPayload): Promise<Wa
 export async function deleteAdminOrder(orderId: string): Promise<void> {
   const { body } = await adminFetch(`/admin/orders/${encodeURIComponent(orderId)}`, { method: 'DELETE' });
   if (!(body as { success?: boolean } | null)?.success) throw new Error((body as { message?: string } | null)?.message || 'Unable to delete this order.');
+}
+
+export async function updateAdminOrderEmail(orderId: string, email: string): Promise<void> {
+  const { body } = await adminFetch(`/admin/orders/${encodeURIComponent(orderId)}/customer-email`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ email }),
+  });
+  if (!(body as { success?: boolean } | null)?.success) throw new Error((body as { message?: string } | null)?.message || 'Unable to update the customer email.');
+}
+
+export async function resendAdminOrderConfirmation(orderId: string): Promise<void> {
+  const { body } = await adminFetch(`/admin/orders/${encodeURIComponent(orderId)}/resend-confirmation`, { method: 'POST' });
+  if (!(body as { success?: boolean } | null)?.success) throw new Error((body as { message?: string } | null)?.message || 'Unable to resend the confirmation email.');
 }
 
 export async function saveFulfillmentStatuses(

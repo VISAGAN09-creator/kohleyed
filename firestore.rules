@@ -9,6 +9,7 @@ service cloud.firestore {
       allow read: if collectionName != 'orders'
         && collectionName != 'mail'
         && collectionName != 'pendingOrders'
+        && collectionName != 'checkoutAttempts'
         && collectionName != 'newsletter'
         && collectionName != 'orders_production'
         && collectionName != 'orders_out_for_delivery'
@@ -40,6 +41,14 @@ service cloud.firestore {
     // Checkout and newsletter records contain customer data. Client access is
     // denied even for authenticated users; trusted server code uses Admin SDK.
     match /pendingOrders/{document} {
+      allow read, write: if false;
+    }
+
+    match /checkoutAttempts/{document} {
+      allow read, write: if false;
+    }
+
+    match /paymentWebhookEvents/{document} {
       allow read, write: if false;
     }
 

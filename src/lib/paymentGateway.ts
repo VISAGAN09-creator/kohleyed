@@ -1,5 +1,6 @@
 export type CreateOrderResponse = {
   orderId: string;
+  razorpayOrderId: string;
   amount: number;
   currency: string;
   gatewayData: { keyId?: string; razorpayOrderId?: string; amount?: number };
@@ -50,7 +51,7 @@ export function openCheckout(context: CheckoutContext, callbacks: CheckoutCallba
     callbacks.onError('Payment checkout could not be initialised.');
     return;
   }
-  if (amount <= 0 || context.orderData.currency !== 'INR' || razorpayOrderId !== context.orderData.orderId
+  if (amount <= 0 || context.orderData.currency !== 'INR' || razorpayOrderId !== context.orderData.razorpayOrderId
     || !Number.isFinite(context.orderData.amount) || Math.round(context.orderData.amount * 100) !== amount
     || !Number.isSafeInteger(context.expectedAmountPaise) || amount !== context.expectedAmountPaise) {
     console.error('[Payment Amount] Checkout blocked', { orderId: context.orderData.orderId, amountPaise: amount, expectedAmountPaise: context.expectedAmountPaise });
